@@ -1,17 +1,43 @@
 name: Issue Branch Handler
 
+# Legacy, opt-in module. The default path is the local command
+# ktemplate branch, which makes the branch in under 2 seconds. Install
+# this handler only when a repo wants the server to make branches and draft
+# PRs. Set branching to legacy-action in ktemplate.json, then run
+# ktemplate sync.
+#
+# Makes the branch and the draft PR for an issue when someone adds the
+# start label. A new issue gets no branch, so it can wait with no branch
+# until work begins. The issue also needs one type label: epic, feature,
+# task, bug or hotfix. The close handler runs for any closed issue with a
+# type label.
+
 on:
     issues:
-        types: [opened, labeled, closed]
+        types: [labeled, closed]
+
+# One run at a time for each issue. An issue created with a type label
+# and start sends two labeled events, and both can pass the job gate.
+concurrency:
+    group: issue-branch-${{ github.event.issue.number }}
+    cancel-in-progress: false
 
 jobs:
     handle-issue-branch:
+        # A labeled event runs the job when the added label is start, or when
+        # it is a type label and the issue already has start. So the order of
+        # the two labels does not matter.
         if: >-
-            contains(github.event.issue.labels.*.name, 'epic') ||
-            contains(github.event.issue.labels.*.name, 'feature') ||
-            contains(github.event.issue.labels.*.name, 'task') ||
-            contains(github.event.issue.labels.*.name, 'bug') ||
-            contains(github.event.issue.labels.*.name, 'hotfix')
+            (github.event.action == 'closed' ||
+             (github.event.action == 'labeled' && github.event.issue.state == 'open' &&
+              (github.event.label.name == 'start' ||
+               (contains(github.event.issue.labels.*.name, 'start') &&
+                contains(fromJSON('["epic","feature","task","bug","hotfix"]'), github.event.label.name))))) &&
+            (contains(github.event.issue.labels.*.name, 'epic') ||
+             contains(github.event.issue.labels.*.name, 'feature') ||
+             contains(github.event.issue.labels.*.name, 'task') ||
+             contains(github.event.issue.labels.*.name, 'bug') ||
+             contains(github.event.issue.labels.*.name, 'hotfix'))
         runs-on: ubuntu-latest
         permissions:
             issues: write
@@ -20,18 +46,51 @@ jobs:
 
         steps:
             - name: Checkout repository
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open'
               uses: actions/checkout@v6
               with:
                   fetch-depth: 0
 
             - name: Determine branch configuration
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open'
               id: config
               uses: actions/github-script@v8
+              env:
+                  BRANCH_BASE: ${{ vars.BRANCH_BASE }}
               with:
                   script: |
                       const labels = context.payload.issue.labels.map(l => l.name);
+
+                      // Parse "Branch off" override from issue body. Two accepted forms:
+                      //
+                      // 1. Inline magic line (free-form issues, manual edits):
+                      //      Branch off: feature/149-new-trip-flow
+                      //      **Branch off:** `feature/149-new-trip-flow`
+                      //
+                      // 2. Issue Form rendering — when an input field labelled "Branch off"
+                      //    is filled in, GitHub renders it as a markdown heading followed
+                      //    by the value on subsequent lines:
+                      //      ### Branch off
+                      //
+                      //      feature/149-new-trip-flow
+                      //
+                      // Case-insensitive. First match wins. Empty / "main" / "_No response_"
+                      // are treated as "no override" (default fallback applies).
+                      const issueBody = context.payload.issue.body || '';
+                      const inlineRe = /(?:^|\n)\s*\**\s*branch\s*off\s*:\**\s*[`'"]?\s*([A-Za-z0-9._/\-]+)\s*[`'"]?\s*(?:\r?\n|$)/i;
+                      const headingRe = /(?:^|\n)\s*#{1,6}\s*branch\s*off\s*\r?\n+\s*[`'"]?\s*([A-Za-z0-9._/\-]+)\s*[`'"]?\s*(?:\r?\n|$)/i;
+                      const branchOffMatch = issueBody.match(inlineRe) || issueBody.match(headingRe);
+                      let branchOffOverride = '';
+                      if (branchOffMatch && branchOffMatch[1]) {
+                          const candidate = branchOffMatch[1].trim();
+                          if (candidate && !/^(main|master|none|n\/a|-|_no_response_)$/i.test(candidate)) {
+                              branchOffOverride = candidate;
+                              console.log(`Detected Branch off override: ${branchOffOverride}`);
+                          } else {
+                              console.log(`Branch off value '${candidate}' treated as default (main).`);
+                          }
+                      }
+                      core.setOutput('branch_off_override', branchOffOverride);
 
                       // Priority order: epic > feature > task > bug > hotfix
                       let prefix = 'feature';
@@ -78,14 +137,14 @@ jobs:
                         }
                       `;
 
-                      // The workflow starts on "opened", often before the sub-issue
-                      // link exists. A feature or task waits up to 60 seconds for it.
-                      const isChild = prefix === 'feature' || prefix === 'task';
-                      const tries = isChild && context.payload.action === 'opened' ? 7 : 1;
+                      // The handler reads the parent link once and never polls. Link
+                      // the parent before you add the start label. With BRANCH_BASE
+                      // set to main, the parent branch is never the base, so the
+                      // handler skips the query.
+                      const baseIsMain = (process.env.BRANCH_BASE || '').trim().toLowerCase() === 'main';
                       let parent = null;
 
-                      for (let i = 0; i < tries && parent === null; i++) {
-                        if (i > 0) await new Promise(resolve => setTimeout(resolve, 10000));
+                      if (!baseIsMain) {
                         try {
                           const result = await github.graphql(query, {
                             owner: context.repo.owner,
@@ -117,7 +176,7 @@ jobs:
                       }
 
             - name: Sanitize parent branch name
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open' && steps.config.outputs.parent_exists == 'true'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open' && steps.config.outputs.parent_exists == 'true'
               id: sanitize-parent
               uses: ./.github/actions/sanitize-branch-name
               with:
@@ -126,44 +185,82 @@ jobs:
                   prefix: ${{ steps.config.outputs.parent_prefix }}
 
             - name: Calculate base branch
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open'
               id: base-branch
               env:
                   PARENT_EXISTS: ${{ steps.config.outputs.parent_exists }}
                   PARENT_BRANCH_NAME: ${{ steps.sanitize-parent.outputs.branch-name }}
                   CURRENT_PREFIX: ${{ steps.config.outputs.prefix }}
+                  BRANCH_OFF_OVERRIDE: ${{ steps.config.outputs.branch_off_override }}
+                  BRANCH_BASE: ${{ vars.BRANCH_BASE }}
               run: |
-                  # Hierarchy enforcement:
-                  # epic -> always from main
-                  # feature -> from epic branch (if parent is epic), else main
-                  # task -> from feature/epic branch (if parent), else main
-                  # bug/hotfix -> standalone, always from main
+                  # Resolution order:
+                  # 1. Explicit "Branch off: <branch>" line in issue body (highest priority).
+                  #    Falls back to hierarchy/main if the named branch does not exist on origin.
+                  # 2. The BRANCH_BASE repo variable. When it is main, every branch
+                  #    starts from main. A repo that merges each PR into main sets it.
+                  # 3. Hierarchy via tracked-in (sub-issue) parent:
+                  #    epic / hotfix / bug -> main
+                  #    feature / task -> parent branch if parent issue exists, else main
+                  # 4. Default: main
+
+                  git fetch origin --quiet || true
+
+                  # True only when origin has the exact branch. A substring match is
+                  # wrong: the name "feat" must not match refs/heads/feature/1-x.
+                  remote_has() {
+                    git ls-remote --heads origin | cut -f2 | grep -Fxq "refs/heads/$1"
+                  }
+
+                  if [ -n "$BRANCH_OFF_OVERRIDE" ]; then
+                    if remote_has "$BRANCH_OFF_OVERRIDE"; then
+                      echo "Using explicit Branch off override: $BRANCH_OFF_OVERRIDE"
+                      echo "BASE_BRANCH=$BRANCH_OFF_OVERRIDE" >> "$GITHUB_ENV"
+                      echo "BASE_SOURCE=override" >> "$GITHUB_ENV"
+                      exit 0
+                    else
+                      echo "::warning::Branch off override '$BRANCH_OFF_OVERRIDE' does not exist on origin. Falling back to hierarchy/main."
+                      echo "BASE_OVERRIDE_MISSING=$BRANCH_OFF_OVERRIDE" >> "$GITHUB_ENV"
+                    fi
+                  fi
+
+                  BASE_MODE=$(printf '%s' "$BRANCH_BASE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+                  if [ "$BASE_MODE" == "main" ]; then
+                    echo "BASE_BRANCH=main" >> "$GITHUB_ENV"
+                    echo "BASE_SOURCE=variable" >> "$GITHUB_ENV"
+                    echo "The BRANCH_BASE repo variable is main. Every branch starts from main."
+                    exit 0
+                  fi
 
                   if [ "$CURRENT_PREFIX" == "epic" ] || [ "$CURRENT_PREFIX" == "hotfix" ]; then
-                    echo "BASE_BRANCH=main" >> $GITHUB_ENV
+                    echo "BASE_BRANCH=main" >> "$GITHUB_ENV"
+                    echo "BASE_SOURCE=hierarchy" >> "$GITHUB_ENV"
                     echo "$CURRENT_PREFIX branches always target main."
                   elif [ "$CURRENT_PREFIX" == "bug" ]; then
-                    echo "BASE_BRANCH=main" >> $GITHUB_ENV
+                    echo "BASE_BRANCH=main" >> "$GITHUB_ENV"
+                    echo "BASE_SOURCE=hierarchy" >> "$GITHUB_ENV"
                     echo "Bug branches target main."
                   elif [ "$PARENT_EXISTS" == "true" ]; then
                     PARENT_BRANCH="$PARENT_BRANCH_NAME"
                     echo "Calculated parent branch: $PARENT_BRANCH"
 
-                    git fetch origin --quiet
-                    if git ls-remote --heads origin "$PARENT_BRANCH" | grep -q "$PARENT_BRANCH"; then
+                    if remote_has "$PARENT_BRANCH"; then
                       echo "Parent branch exists."
-                      echo "BASE_BRANCH=$PARENT_BRANCH" >> $GITHUB_ENV
+                      echo "BASE_BRANCH=$PARENT_BRANCH" >> "$GITHUB_ENV"
+                      echo "BASE_SOURCE=parent" >> "$GITHUB_ENV"
                     else
                       echo "Parent branch $PARENT_BRANCH does not exist. Falling back to main."
-                      echo "BASE_BRANCH=main" >> $GITHUB_ENV
+                      echo "BASE_BRANCH=main" >> "$GITHUB_ENV"
+                      echo "BASE_SOURCE=fallback" >> "$GITHUB_ENV"
                     fi
                   else
                     echo "No parent issue. Base branch is main."
-                    echo "BASE_BRANCH=main" >> $GITHUB_ENV
+                    echo "BASE_BRANCH=main" >> "$GITHUB_ENV"
+                    echo "BASE_SOURCE=default" >> "$GITHUB_ENV"
                   fi
 
             - name: Sanitize branch name
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open'
               id: sanitize
               uses: ./.github/actions/sanitize-branch-name
               with:
@@ -172,21 +269,26 @@ jobs:
                   prefix: ${{ steps.config.outputs.prefix }}
 
             - name: Create branch
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open'
               id: create-branch
+              env:
+                  BRANCH_NAME: ${{ steps.sanitize.outputs.branch-name }}
+                  BASE_BRANCH: ${{ env.BASE_BRANCH }}
               run: |
-                  BRANCH_NAME="${{ steps.sanitize.outputs.branch-name }}"
-                  BASE_BRANCH="${{ env.BASE_BRANCH }}"
-
                   echo "Creating $BRANCH_NAME from $BASE_BRANCH"
 
                   git fetch origin --quiet
 
+                  # True only when origin has the exact branch, not a longer name.
+                  remote_has() {
+                    git ls-remote --heads origin | cut -f2 | grep -Fxq "refs/heads/$1"
+                  }
+
                   # Check if branch already exists
-                  if git ls-remote --heads origin "$BRANCH_NAME" | grep -q "$BRANCH_NAME"; then
+                  if remote_has "$BRANCH_NAME"; then
                     echo "Branch $BRANCH_NAME already exists, skipping creation"
-                    echo "BRANCH_EXISTS=true" >> $GITHUB_ENV
-                    echo "BRANCH_NAME=$BRANCH_NAME" >> $GITHUB_ENV
+                    echo "BRANCH_EXISTS=true" >> "$GITHUB_ENV"
+                    echo "BRANCH_NAME=$BRANCH_NAME" >> "$GITHUB_ENV"
                     exit 0
                   fi
 
@@ -199,24 +301,26 @@ jobs:
 
                   if git push origin "$BRANCH_NAME"; then
                     echo "Branch created successfully"
-                    echo "BRANCH_EXISTS=false" >> $GITHUB_ENV
+                    echo "BRANCH_EXISTS=false" >> "$GITHUB_ENV"
                   else
                     git fetch origin --quiet
-                    if git ls-remote --heads origin "$BRANCH_NAME" | grep -q "$BRANCH_NAME"; then
+                    if remote_has "$BRANCH_NAME"; then
                       echo "Branch was created by another run"
-                      echo "BRANCH_EXISTS=true" >> $GITHUB_ENV
+                      echo "BRANCH_EXISTS=true" >> "$GITHUB_ENV"
                     else
                       echo "Failed to create branch"
                       exit 1
                     fi
                   fi
 
-                  echo "BRANCH_NAME=$BRANCH_NAME" >> $GITHUB_ENV
+                  echo "BRANCH_NAME=$BRANCH_NAME" >> "$GITHUB_ENV"
 
             - name: Create pull request
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open' && env.BRANCH_EXISTS == 'false'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open' && env.BRANCH_EXISTS == 'false'
               id: create-pr
               uses: actions/github-script@v8
+              env:
+                  ISSUE_PREFIX: ${{ steps.config.outputs.prefix }}
               with:
                   script: |
                       const branchName = process.env.BRANCH_NAME;
@@ -238,8 +342,8 @@ jobs:
 
                         // Derive PR title from issue label
                         const issueTitle = context.payload.issue.title;
-                        const prefix = '${{ steps.config.outputs.prefix }}';
-                        const prefixMap = { epic: 'epic', feature: 'feat', task: 'chore', bug: 'fix', hotfix: 'hotfix' };
+                        const prefix = process.env.ISSUE_PREFIX;
+                        const prefixMap = { epic: 'feat', feature: 'feat', task: 'chore', bug: 'fix', hotfix: 'hotfix' };
                         const commitPrefix = prefixMap[prefix] || 'feat';
                         const strippedTitle = issueTitle.replace(/^\[(Epic|Feature|Task|Bug|Hotfix)\][:\s]*/i, '');
                         const prTitle = `${commitPrefix}: ${strippedTitle}`;
@@ -250,7 +354,7 @@ jobs:
                           title: prTitle,
                           head: branchName,
                           base: baseBranch,
-                          body: `Closes #${context.issue.number}\n\n${context.payload.issue.body || 'No description provided.'}\n\n---\n\nThis pull request was automatically created from issue #${context.issue.number}. Base branch: \`${baseBranch}\`.`,
+                          body: `Closes #${context.issue.number}\n\n${context.payload.issue.body || 'No description provided.'}\n\n---\n\nThe issue branch handler created this pull request from issue #${context.issue.number}. Base branch: \`${baseBranch}\`.`,
                           draft: true
                         });
 
@@ -263,12 +367,15 @@ jobs:
                       }
 
             - name: Add PR label
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open' && steps.create-pr.outputs.pr_number
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open' && steps.create-pr.outputs.pr_number
               uses: actions/github-script@v8
+              env:
+                  PR_NUMBER: ${{ steps.create-pr.outputs.pr_number }}
+                  PR_LABEL: ${{ steps.config.outputs.pr_label }}
               with:
                   script: |
-                      const prNumber = ${{ steps.create-pr.outputs.pr_number }};
-                      const prLabel = '${{ steps.config.outputs.pr_label }}';
+                      const prNumber = Number(process.env.PR_NUMBER);
+                      const prLabel = process.env.PR_LABEL;
 
                       if (!prNumber || !prLabel) return;
 
@@ -285,37 +392,58 @@ jobs:
                       }
 
             - name: Comment on issue
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open' && steps.create-pr.outputs.result != 'null'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open' && steps.create-pr.outputs.pr_number
               uses: actions/github-script@v8
               env:
                   BRANCH_NAME: ${{ env.BRANCH_NAME }}
                   BASE_BRANCH: ${{ env.BASE_BRANCH }}
-                  PR_NUMBER: ${{ steps.create-pr.outputs.result }}
+                  BASE_SOURCE: ${{ env.BASE_SOURCE }}
+                  BASE_OVERRIDE_MISSING: ${{ env.BASE_OVERRIDE_MISSING }}
+                  PR_NUMBER: ${{ steps.create-pr.outputs.pr_number }}
               with:
                   script: |
                       const branchName = process.env.BRANCH_NAME;
                       const baseBranch = process.env.BASE_BRANCH;
+                      const baseSource = process.env.BASE_SOURCE || 'default';
+                      const overrideMissing = process.env.BASE_OVERRIDE_MISSING || '';
                       const prNumber = process.env.PR_NUMBER;
 
                       if (!prNumber || prNumber === 'null') return;
+
+                      const sourceLabelMap = {
+                        override: 'explicit `Branch off:` override',
+                        variable: '`BRANCH_BASE` repo variable',
+                        parent: 'parent issue (sub-issue tracking)',
+                        hierarchy: 'branch-type hierarchy rule',
+                        fallback: 'fallback (parent branch missing)',
+                        default: 'default'
+                      };
+                      const sourceLabel = sourceLabelMap[baseSource] || baseSource;
+
+                      let warning = '';
+                      if (overrideMissing) {
+                        warning = `\n\n> :warning: The \`Branch off: ${overrideMissing}\` override was ignored because that branch does not exist on origin. Falling back to \`${baseBranch}\`.`;
+                      }
 
                       await github.rest.issues.createComment({
                         issue_number: context.issue.number,
                         owner: context.repo.owner,
                         repo: context.repo.repo,
-                        body: `Branch \`${branchName}\` and PR #${prNumber} created.\n\n- **Branch**: \`${branchName}\`\n- **Base**: \`${baseBranch}\`\n- **PR**: #${prNumber}\n\n\`\`\`bash\ngit fetch origin\ngit checkout ${branchName}\n\`\`\`\n\n<!-- branch-name: ${branchName} -->`
+                        body: `Branch \`${branchName}\` and PR #${prNumber} created.\n\n- **Branch**: \`${branchName}\`\n- **Base**: \`${baseBranch}\` _(via ${sourceLabel})_\n- **PR**: #${prNumber}${warning}\n\n\`\`\`bash\ngit fetch origin\ngit checkout ${branchName}\n\`\`\`\n\n<!-- branch-name: ${branchName} -->`
                       });
 
             - name: Assign issue
-              if: (github.event.action == 'opened' || github.event.action == 'labeled') && github.event.issue.state == 'open'
+              if: github.event.action == 'labeled' && github.event.issue.state == 'open'
               uses: actions/github-script@v8
+              env:
+                  ASSIGNEE: ${{ vars.ISSUE_ASSIGNEE || github.repository_owner }}
               with:
                   script: |
                       await github.rest.issues.addAssignees({
                         issue_number: context.issue.number,
                         owner: context.repo.owner,
                         repo: context.repo.repo,
-                        assignees: ['Kiriketsuki']
+                        assignees: [process.env.ASSIGNEE]
                       });
 
             - name: Handle issue close
